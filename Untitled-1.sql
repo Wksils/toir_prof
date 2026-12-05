@@ -201,4 +201,103 @@ create unique index if not exists ux_esh_one_open on equipment_status_history (e
 create unique index if not exists ux_schedule_one_active on maintenance_schedule (equipment_id, maintenance_type_id) where status in ('запланировано', 'назначено', 'выполняется');
 create unique index if not exists ux_wo_one_per_schedule on work_orders(schedule_id) where schedule_id is not null;
 
+-- два основных триггера. на чемпе писать в первую очередь!
+create or replace function trg_equipments_before_update() returns trigger as $$
+begin
+    if old.status = 'выведено из эксплуатации' and new.status <> old.status then
+        raise exception 'Оборудование % выведено из эксплуатации, смена статуса запрещена',
+            old.inventory_number;
+    end if;
+
+    if new.put_into_work_at > CURRENT_DATE then raise exception 'Дата ввода в работу не может быть в будущем';
+    end if;
+
+    new.updated_at := now();
+    return new;
+end;
+$$ language plpgsql;
+
+drop trigger if exists equipments_before_update on equipments;
+create trigger equipments_before_update before update on equipments 
+    for each row execute function trg_equipments_before_update();
+
+
+create or replace function trg_wo_check_dates() returns trigger as $$
+begin
+    if new.created_at > now() then
+        raise exception 'Дата создания заявки не может быть в будущем';
+    end if;
+
+    if new.planned_start is not null and new.planned_start::date < new.created_at::date then
+        raise exception 'Плановая дата начала не может быть раньше даты создания';
+    end if;
+
+    if new.planned_start is not null and new.planned_end is not null 
+        and new.planned_end <= new.planned_start then
+        raise exception 'Плановая дата окончания должна быть позже плановой даты начала';
+    end if;
+
+    if new.actual_start is not null and new.actual_start::date < new.created_at::date then
+        raise exception 'Фактическая дата начала не может быть раньше даты создания';
+    end if;
+
+    if new.actual_start is not null and new.actual_end is not null and new.actual_end <= new.actual_start then
+        raise exception 'Фактическая дата окончания должна быть позже фактической даты начала';
+    end if;
+
+    new.updated_at := now();
+    return new;
+end;
+$$ language plpgsql;
+drop trigger if exists wo_2_check_dates on work_orders;
+create trigger wo_2_check_dates before insert or update on work_orders
+for each row execute function trg_wo_check_dates();
+
+create or replace function trg_wo_check_transition() returns trigger as $$
+begin
+    if new.status is not distinct from old.status then
+        return new;
+    end if;
+
+    if new.status = 'отменена' then 
+        if old.status in ('закрыта', 'отменена') then 
+        raise exception 'Заявку в статусе "%" отменить нельзя', old.status;
+    end if;
+
+    if old.actual_start is not null then 
+        raise exception 'Нельзя отменить заявку: работы уже начаты';
+    end if;
+
+    elsif not(
+        (old.status = 'создана' and new.status='назначена') or
+        (old.status = 'назначена' and new.status='в работе') or
+        (old.status = 'в работе' and new.status in ('ожидает материалов', 'выполнена')) or
+        (old.status = 'ожидает материалов' and new.status='в работе') or
+        (old.status = 'выполнена' and new.status in ('закрыта', 'в работе')) 
+    ) then 
+    raise exception 'Недопустимый переход статуса заявки: % -> %', old.status, new.status;
+    end if;
+
+    if new.status = 'назначена' and new.crew_id is null then 
+        raise exception 'Нельзя назначить заявку без бригады';
+    end if;
+
+    if new.status = 'в работе' and new.actual_start is null then 
+        new.actual_start := now();
+    end if;
+
+    if new.status = 'выполнена' and new.actual_end is null then 
+        new.actual_end := now();
+    end if;
+    return new;
+end;
+$$ language plpgsql;
+
+drop trigger if exists wo_1_check_transition on work_orders;
+create trigger wo_1_check_transition before update on work_orders
+for each row execute function trg_wo_check_transition();
+
+create sequence if not exists work_order_seq;
+alter table work_orders
+alter column number set default ('Z-' || extract(year from now())::integer || '-' || lpad(nextval('work_order_seq')::text, 4, '0'));
 
