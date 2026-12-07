@@ -301,3 +301,169 @@ create sequence if not exists work_order_seq;
 alter table work_orders
 alter column number set default ('Z-' || extract(year from now())::integer || '-' || lpad(nextval('work_order_seq')::text, 4, '0'));
 
+-- функции
+ create or replace function get_equipment_downtime_hours(p_equipment_id integer, p_from date, p_to date) returns numeric as $$
+ declare 
+    v_from timestamptz := p_from::timestamptz;
+    v_to timestamptz := (p_to + 1)::timestamptz;
+    v_hours numeric;
+begin
+    if p_from > p_to then 
+        raise exception 'Дата начала периода не может быть позже даты окончания';
+    end if;
+
+    if not exists (select 1 from equipments where id = p_equipment_id) then 
+        raise exception 'Оборудование % не найдено', p_equipment_id;
+    end if;
+
+    select coalesce(sum(
+        extract(epoch from
+         least (coalesce(w.actual_end, now()), v_to) - greatest(w.actual_start, v_from)
+         ) / 3600), 0)
+    into v_hours from work_orders w where w.equipment_id = p_equipment_id 
+    and w.status in ('в работе', 'выполнена')
+    and w.actual_start is not NULL
+    and w.actual_start < v_to
+    and coalesce(w.actual_end, now()) > v_from;
+
+    return round(v_hours, 2);
+end;
+$$ language plpgsql stable;
+
+create or replace function next_maintenance_date(p_equipment_id integer, p_type_id integer)
+returns date as $$
+declare
+    v_period integer;
+    v_last date;
+begin
+    select period_days into v_period from maintenance_types 
+    where id = p_type_id;
+
+    if not found then
+        raise exception 'Вид ТО % не найден', p_type_id;
+    end if;
+
+    if v_period is null then 
+        return null;
+    end if;
+
+    select max(actual_end)::date into v_last from work_orders
+    where equipment_id = p_equipment_id and maintenance_type_id = p_type_id
+    and status in('выполнена', 'закрыта');
+
+    if v_last is null then 
+        select commissioned_at into v_last from equipments
+        where id = p_equipment_id;
+
+        if not found then 
+            raise exception 'Оборудование % не найдено', p_equipment_id;
+        end if;
+    end if;
+
+    return v_last + v_period;
+end;
+$$ language plpgsql stable;
+
+create or replace function workshop_report(
+    p_workshop_id integer, p_from date, p_to date
+) returns table(block_name text, metric text, val numeric) as $$
+declare 
+    v_from timestamptz := p_from::timestamptz;
+    v_to timestamptz := (p_to + 1):: timestamptz;
+
+begin
+     if p_from > p_to then
+        raise exception 'Дата начала периода не может быть позже даты окончания';
+    end if;
+
+    if not exists (select 1 from workshops where id = p_workshop_id) then 
+        raise exception 'Цех % не найден', p_workshop_id;
+    end if;
+
+    return query
+    select t.block_text, t.metric_text, t.value_num
+    from (
+        select 1 as ord, 0::numeric as sub,
+        'Оборудование'::text as block_text,
+        'Всего единиц'::text as metric_text,
+        count(*)::numeric as value_num
+        from equipments e
+        where e.workshop_id = p_workshop_id
+
+        union all
+
+        select 2, 0::numeric, 'Статусы оборудования', s.st, count(e.id)::numeric
+            from (values ('в работе'), ('в ремонте'), ('в простое'), ('выведено из эксплуатации')) as s(st)
+            left join equipments e on e.status = s.st and e.workshop_id = p_workshop_id
+            group by s.st
+
+        union all
+
+        select 3, 0::numeric, 'Заявки', 'Создано', count(*)::numeric
+            from work_orders w
+            join equipments e on e.id = w.equipment_id
+            where e.workshop_id = p_workshop_id 
+            and w.created_at >= v_from and w.created_at < v_to
+
+        union all 
+
+        select 4, 0::numeric, 'Заявки', 'Выполнено', count(*)::numeric
+            from work_orders w join equipments e on e.id = w.equipment_id
+            where e.workshop_id = p_workshop_id
+            and w.status in ('выполнена', 'закрыта')
+            and w.actual_end >= v_from and w.actual_end < v_to
+
+        union all
+
+        select 5, 0::numeric, 'Заявки', 'Просрочено', count(*)::numeric
+            from work_orders w join equipments e on e.id = w.equipment_id
+            where e.workshop_id = p_workshop_id
+            and w.planned_end >= v_from and w.planned_end < v_to
+            and(
+                (w.actual_start is null
+                and w.status not in ('выполнена', 'закрыта', 'отменена')
+                and w.planned_end < now())
+                or w.actual_end > w.planned_end
+            ) 
+
+        union all
+
+        select 6, 0::numeric, 'Простои', 'Общее время простоев, ч',
+            coalesce(sum(get_equipment_downtime_hours(e.id, p_from, p_to)), 0)
+        from equipments e
+        where e.workshop_id = p_workshop_id
+
+        union all
+
+        select 7, 0::numeric, 'Заявки', 'Среднее время выполнения, ч',
+            coalesce(round(avg(extract(epoch from (w.actual_end - w.actual_start)) / 3600), 2), 0)
+        from work_orders w join equipments e on e.id = w.equipment_id
+        where e.workshop_id = p_workshop_id 
+        and w.actual_start is not null and w.actual_end is not null
+        and w.actual_end >= v_from and w.actual_end < v_to
+
+        union all
+
+        (select 8, -count(*)::numeric, 'Причины отказов',
+            w.failure_reason, count(*)::numeric
+        from work_orders w join equipments e on e.id = w.equipment_id
+        where e.workshop_id = p_workshop_id
+        and w.failure_reason is not null
+        and w.created_at >= v_from and w.created_at < v_to
+        group by w.failure_reason order by count(*) desc limit 5)
+
+        union all
+
+        (select 9, -sum(wm.quantity), 'Топ 5 материалов по расходу',
+            m.name || ' (' || m.unit || ')', sum(wm.quantity)
+            from work_order_materials wm
+            join work_orders w on w.id = wm.work_order_id
+            join equipments e on e.id = w.equipment_id
+            join materials m on m.id = wm.material_id
+            where e.workshop_id = p_workshop_id
+            and wm.written_off_at >= v_from and wm.written_off_at < v_to
+            group by m.id, m.name, m.unit
+            order by sum(wm.quantity) desc limit 5)
+    ) as t(ord, sub, block_text, metric_text,value_num) order by t.ord, t.sub, t.metric_text;
+end;
+$$ language plpgsql stable;
